@@ -1,10 +1,12 @@
 # Private-use HDF5 filter ID and version tag for the integer-delta format.
 const QUANTIZED_FILTER_ID = API.H5Z_filter_t(61917)
+const RANGE_QUANTIZED_FILTER_ID = API.H5Z_filter_t(61918)
 const QUANTIZED_FORMAT = UInt32(0x31514356)  # VCQ1 in little-endian byte order
 const QUANTIZED_HEADER_BYTES = 6 * sizeof(UInt32)
 const NATIVE_LITTLE_ENDIAN = Base.ENDIAN_BOM == 0x04030201
 const DEFAULT_ADC_LSB_VOLTS = 1.0 / 2400
 const DEFAULT_NOISE_FRACTION = 0.10
+const DEFAULT_QUANTIZATION_BITS = 24
 
 struct QuantizedDeltaFilter <: Filters.Filter
     word_bytes::Cuint
@@ -22,6 +24,38 @@ end
 
 Filters.filterid(::Type{QuantizedDeltaFilter}) = QUANTIZED_FILTER_ID
 Filters.filtername(::Type{QuantizedDeltaFilter}) = "CompressV2 bounded quantized delta"
+
+struct RangeQuantizedDeltaFilter <: Filters.Filter
+    word_bytes::Cuint
+    level::Cuint
+    bits::Cuint
+    lower_low::Cuint
+    lower_high::Cuint
+    upper_low::Cuint
+    upper_high::Cuint
+    little_endian::Cuint
+end
+
+function RangeQuantizedDeltaFilter(word_bytes, level, bits, lower, upper)
+    lo, hi = reinterpret(UInt64, lower), reinterpret(UInt64, upper)
+    return RangeQuantizedDeltaFilter(word_bytes, level, bits, lo & 0xffffffff, lo >> 32,
+        hi & 0xffffffff, hi >> 32, NATIVE_LITTLE_ENDIAN)
+end
+
+Filters.filterid(::Type{RangeQuantizedDeltaFilter}) = RANGE_QUANTIZED_FILTER_ID
+Filters.filtername(::Type{RangeQuantizedDeltaFilter}) = "CompressV2 range quantized delta"
+
+function range_quantization(lower, upper, bits)
+    last_code = (Int64(1) << bits) - 1
+    step = (upper - lower) / last_code
+    return (; lower, upper, last_code, step)
+end
+
+function restore_range_value(code, range)
+    code == 0 && return range.lower
+    code == range.last_code && return range.upper
+    return fma(Float64(code), range.step, range.lower)
+end
 
 function validate_quantization_options(adc_lsb_volts, noise_fraction)
     lsb, fraction = Float64(adc_lsb_volts), Float64(noise_fraction)
@@ -145,8 +179,11 @@ function encode_quantized_chunk(raw, ::Type{T}, step, max_abs_error, level) wher
         restored = T(Float64(codes[index]) * step)
         abs(Float64(restored) - original) <= max_abs_error || return nothing
     end
+    return compress_quantized_codes(codes, level, length(raw))
+end
+
+function compress_quantized_codes(codes, level, best_size)
     best = nothing
-    best_size = length(raw)
     for order in 1:2
         compressed = encode_quantized_differences(codes, order, level)
         if compressed !== nothing && length(compressed) < best_size
@@ -157,7 +194,8 @@ function encode_quantized_chunk(raw, ::Type{T}, step, max_abs_error, level) wher
     return best
 end
 
-function decode_quantized_chunk(compressed, ::Type{T}, ::Type{Word}, step, swap_bytes) where {T,Word}
+function decode_quantized_chunk(compressed, ::Type{T}, ::Type{Word}, step, swap_bytes;
+                                range = nothing) where {T,Word}
     payload = decompress_zstd(compressed; minimum_size = QUANTIZED_HEADER_BYTES,
         maximum_size = MAX_DICTIONARY_CHUNK_BYTES + QUANTIZED_HEADER_BYTES)
     header = ltoh.(reinterpret(UInt32, @view payload[1:QUANTIZED_HEADER_BYTES]))
@@ -186,7 +224,13 @@ function decode_quantized_chunk(compressed, ::Type{T}, ::Type{Word}, step, swap_
         codes[index + order] = Int32(previous)
         previous_delta = order == 2 ? delta : 0
     end
-    values = T.(Float64.(codes) .* step)
+    values = if isnothing(range)
+        T.(Float64.(codes) .* step)
+    else
+        all(code -> 0 <= code <= range.last_code, codes) ||
+            error("Invalid range-quantized code")
+        map(code -> T(restore_range_value(code, range)), codes)
+    end
     if swap_bytes
         words = reinterpret(Word, values)
         words .= bswap.(words)
@@ -233,4 +277,55 @@ function quantized_filter(flags::Cuint, setting_count::Csize_t, settings::Ptr{Cu
 end
 
 Filters.filter_cfunc(::Type{QuantizedDeltaFilter}) = @cfunction(quantized_filter,
+    Csize_t, (Cuint, Csize_t, Ptr{Cuint}, Csize_t, Ptr{Csize_t}, Ptr{Ptr{Cvoid}}))
+
+function encode_range_quantized_chunk(raw, ::Type{T}, range, level) where {T}
+    values = reinterpret(T, raw)
+    length(values) >= 2 || return nothing
+    codes = Vector{Int32}(undef, length(values))
+    for i in eachindex(values)
+        x = Float64(values[i])
+        range.lower <= x <= range.upper || return nothing
+        code = round(Int64, (x - range.lower) / range.step)
+        0 <= code <= range.last_code || return nothing
+        restored = T(restore_range_value(code, range))
+        abs(Float64(restored) - x) <= range.step / 2 || return nothing
+        codes[i] = Int32(code)
+    end
+    return compress_quantized_codes(codes, level, length(raw))
+end
+
+function range_quantized_filter(flags::Cuint, setting_count::Csize_t, settings::Ptr{Cuint},
+                                byte_count::Csize_t, buffer_size::Ptr{Csize_t},
+                                buffer::Ptr{Ptr{Cvoid}})::Csize_t
+    try
+        setting_count == 8 || return 0
+        width, level, bits = unsafe_load(settings, 1), unsafe_load(settings, 2), unsafe_load(settings, 3)
+        width in (4, 8) && 1 <= bits <= 31 || return 0
+        T, Word = width == 8 ? (Float64, UInt64) : (Float32, UInt32)
+        lower = reinterpret(Float64, UInt64(unsafe_load(settings, 4)) | (UInt64(unsafe_load(settings, 5)) << 32))
+        upper = reinterpret(Float64, UInt64(unsafe_load(settings, 6)) | (UInt64(unsafe_load(settings, 7)) << 32))
+        range = range_quantization(lower, upper, bits)
+        isfinite(range.step) && range.step / 2 > 0 || return 0
+        little_endian = unsafe_load(settings, 8)
+        little_endian in (0, 1) || return 0
+        swap_bytes = Bool(little_endian) != NATIVE_LITTLE_ENDIAN
+        0 < byte_count <= MAX_DICTIONARY_CHUNK_BYTES || return 0
+        input = unsafe_load(buffer)
+        raw = unsafe_wrap(Vector{UInt8}, Ptr{UInt8}(input), byte_count)
+        if iszero(flags & API.H5Z_FLAG_REVERSE)
+            !swap_bytes && iszero(byte_count % width) || return 0
+            output = encode_range_quantized_chunk(raw, T, range, level)
+            output === nothing && return 0
+        else
+            output = decode_quantized_chunk(raw, T, Word, range.step, swap_bytes; range)
+        end
+        return replace_filter_buffer!(input, output, buffer, buffer_size)
+    catch exception
+        @debug "CompressV2 range quantized delta filter failed" exception=(exception, catch_backtrace())
+        return 0
+    end
+end
+
+Filters.filter_cfunc(::Type{RangeQuantizedDeltaFilter}) = @cfunction(range_quantized_filter,
     Csize_t, (Cuint, Csize_t, Ptr{Cuint}, Csize_t, Ptr{Csize_t}, Ptr{Ptr{Cvoid}}))

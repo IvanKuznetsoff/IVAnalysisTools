@@ -22,11 +22,10 @@ and a compressed stream of successive dictionary-index differences. An
 incompressible chunk uses the original bytes. Both signal and rawdata are
 retained when present.
 
-With `:quantized_delta`, each calibrated signal uses an absolute error bound
-from `propose_compression_tolerance`. The ADC step defaults to `1/2400` V
-(`adc_lsb_volts`) and the rounding error budget to `noise_fraction=0.10`.
-The output stores each signal's bound in `/compression_v2/max_abs_error`.
-Raw waveforms and signals with unavailable calibration use lossless storage.
+With `:quantized_delta`, each calibrated signal uses a uniform grid spanning
+its minimum and maximum, with `quantization_bits=24` by default. The output
+records the resulting bounds in `/compression_v2/max_abs_error`. Raw waveforms
+and ranges that cannot be quantized use lossless storage.
 
 The legacy modes `:blosc`, `:deflate`, and `:none` retain their Float32
 conversion and flatten MATLAB row/column waveforms to vectors. In those modes,
@@ -189,7 +188,7 @@ Filters.filter_cfunc(::Type{DictionaryDeltaFilter}) = @cfunction(dictionary_filt
 include("quantized_delta.jl")
 
 function __init__()
-    for filter in (DictionaryDeltaFilter, QuantizedDeltaFilter)
+    for filter in (DictionaryDeltaFilter, QuantizedDeltaFilter, RangeQuantizedDeltaFilter)
         id = Filters.filterid(filter)
         if API.h5z_filter_avail(id)
             registered = get(Filters.FILTERS, id, nothing)
@@ -244,7 +243,7 @@ end
 
 function write_h5_array!(parent, name, value; filters, target_chunk_bytes,
                          minimum_compression_bytes, preserve_waveform_type,
-                         max_abs_error = 0.0)
+                         max_abs_error = 0.0, quantization_bits = 0)
     stored = !preserve_waveform_type && ndims(value) == 2 && 1 in size(value) ? vec(value) : value
     if stored isa AbstractArray && ndims(stored) > 0 && !isempty(stored) && !isempty(filters) &&
        sizeof(eltype(stored)) * length(stored) >= minimum_compression_bytes
@@ -252,8 +251,18 @@ function write_h5_array!(parent, name, value; filters, target_chunk_bytes,
         if preserve_waveform_type
             width = sizeof(eltype(stored))
             level = only(filters).level
-            dataset_filters = max_abs_error > 0 ? QuantizedDeltaFilter(width, level, max_abs_error) :
-                DictionaryDeltaFilter(width, level)
+            dataset_filter = DictionaryDeltaFilter(width, level)
+            if quantization_bits > 0
+                lower, upper = extrema(Float64, stored)
+                range = range_quantization(lower, upper, quantization_bits)
+                if isfinite(range.step) && range.step / 2 > 0
+                    dataset_filter = RangeQuantizedDeltaFilter(width, level, quantization_bits, lower, upper)
+                    max_abs_error = range.step / 2
+                end
+            elseif max_abs_error > 0
+                dataset_filter = QuantizedDeltaFilter(width, level, max_abs_error)
+            end
+            dataset_filters = dataset_filter
         end
         HDF5.write_dataset(parent, name, stored;
             chunk = choose_chunk_shape(stored, target_chunk_bytes; fill_chunk = preserve_waveform_type),
@@ -350,11 +359,16 @@ function copy_tree!(destination, source, path, references, removed_rawdata,
                         value = stored
                     end
                     max_abs_error = 0.0
+                    quantization_bits = 0
                     if key == "signal" && quantization !== nothing
-                        max_abs_error = something(propose_compression_tolerance(source; quantization...), 0.0)
+                        if haskey(quantization, :bits)
+                            quantization_bits = quantization.bits
+                        else
+                            max_abs_error = something(propose_compression_tolerance(source; quantization...), 0.0)
+                        end
                     end
                     stored_bound = write_h5_array!(destination, key, value;
-                        preserve_waveform_type, max_abs_error, array_options...)
+                        preserve_waveform_type, max_abs_error, quantization_bits, array_options...)
                     target = destination[key]
                     try
                         copy_attributes!(target, child; float32 = !preserve_waveform_type)
@@ -431,9 +445,11 @@ Use `compression=:dictionary_delta` for bit-exact waveforms or
 `compression=:quantized_delta` for bounded-error compression. Both preserve
 the waveform type and shape, and default to `compression_level=7` and
 `target_chunk_bytes=8_000_000` (one million Float64 samples). The quantized
-mode uses `adc_lsb_volts=1/2400` and `noise_fraction=0.10` unless supplied.
-It uses lossless storage for raw waveforms and signals lacking a valid gain
-or decimation factor. Load `IVAnalysisTools` before reading with `h5read`.
+mode uses `quantization_bits=24` (supported range: 1–31) across each signal's
+full observed range. Raw waveforms and constant or nonfinite signals are
+stored losslessly. Chunks that cannot meet the rounding bound or would grow
+are stored unchanged. Explicit `adc_lsb_volts` or `noise_fraction` selects
+the original ADC-based mode. Load `IVAnalysisTools` before reading with `h5read`.
 The legacy `:blosc`, `:deflate`, and `:none` modes default to
 `compression_level=5` and `target_chunk_bytes=1<<20`.
 `minimum_compression_bytes` defaults to 1024 for all modes.
@@ -446,8 +462,9 @@ function process_mat_file(
     blosc_compressor::AbstractString = "blosclz",
     target_chunk_bytes::Integer = compression in (:dictionary_delta, :quantized_delta) ? 8_000_000 : 1 << 20,
     minimum_compression_bytes::Integer = 1024,
-    adc_lsb_volts::Real = DEFAULT_ADC_LSB_VOLTS,
-    noise_fraction::Real = DEFAULT_NOISE_FRACTION,
+    quantization_bits::Union{Nothing,Integer} = nothing,
+    adc_lsb_volts::Union{Nothing,Real} = nothing,
+    noise_fraction::Union{Nothing,Real} = nothing,
     file_as_folder::Bool = false,
     overwrite::Bool = false,
 )
@@ -460,8 +477,18 @@ function process_mat_file(
     if preserve_waveform_type && target_chunk_bytes > MAX_DICTIONARY_CHUNK_BYTES
         throw(ArgumentError("target_chunk_bytes exceeds the delta filters' 64 MiB limit."))
     end
-    quantization = compression === :quantized_delta ?
-        validate_quantization_options(adc_lsb_volts, noise_fraction) : nothing
+    quantization = if compression !== :quantized_delta
+        nothing
+    elseif !isnothing(adc_lsb_volts) || !isnothing(noise_fraction)
+        isnothing(quantization_bits) ||
+            throw(ArgumentError("quantization_bits cannot be combined with ADC-based quantization options"))
+        validate_quantization_options(something(adc_lsb_volts, DEFAULT_ADC_LSB_VOLTS),
+            something(noise_fraction, DEFAULT_NOISE_FRACTION))
+    else
+        bits = something(quantization_bits, DEFAULT_QUANTIZATION_BITS)
+        1 <= bits <= 31 || throw(ArgumentError("quantization_bits must be in 1:31"))
+        (; bits=Int(bits))
+    end
     filters = compression_filters(compression; compression_level, blosc_compressor)
     stem = splitext(basename(mat_path))[1]
     output_path = file_as_folder ? joinpath(output_directory, stem, "raw.h5") :
@@ -507,9 +534,14 @@ function process_mat_file(
                     isempty(removed) || write(processing, "removed_rawdata_paths", removed)
                     isempty(signals) || write(processing, "signal_paths", signals)
                     if quantization !== nothing
-                        write(processing, "adc_lsb_volts", quantization.adc_lsb_volts)
-                        write(processing, "noise_fraction", quantization.noise_fraction)
-                        write(processing, "decimation_filter", "hann_decimate")
+                        if haskey(quantization, :bits)
+                            write(processing, "quantization_bits", quantization.bits)
+                            write(processing, "quantization_range", "signal_extrema")
+                        else
+                            write(processing, "adc_lsb_volts", quantization.adc_lsb_volts)
+                            write(processing, "noise_fraction", quantization.noise_fraction)
+                            write(processing, "decimation_filter", "hann_decimate")
+                        end
                         bounds = create_group(processing, "max_abs_error")
                         try
                             for (channel, bound) in error_bounds
