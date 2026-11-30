@@ -125,6 +125,72 @@ module IVAnalysisTools
 
     fftfreq_index(N) = iseven(N) ? vcat(0:N÷2-1, -N÷2:-1) : vcat(0:(N-1)÷2, -(N-1)÷2:-1)
 
+    function refine_sweep_rate(I, rate)
+        n_cycles = round(Int, length(I) * rate)
+        n_cycles >= 8 || return rate
+
+        width = round(Int, min(32, n_cycles ÷ 4) / rate)
+        last_start = length(I) - width
+        middle_start = last_start ÷ 2
+        t = 0:width-1
+        reference = sinpi.(t ./ (width - 1)).^2 .* cispi.((-2 * rate) .* t)
+        tones = map((0, middle_start, last_start)) do start
+            segment = @view I[start+1:start+width]
+            sum((segment .- mean(segment)) .* reference)
+        end
+        all(!iszero, tones) || return rate
+
+        # Track residual phase on two intervals to keep each increment within
+        # the unambiguous range even when an FFT peak is slightly off-bin.
+        early = angle(tones[2] * conj(tones[1]) * cispi(-2 * rate * middle_start))
+        late = angle(tones[3] * conj(tones[2]) * cispi(-2 * rate * (last_start - middle_start)))
+        return rate + (early + late) / (2π * last_start)
+    end
+
+    """
+        estimate_sweep_period(I; pad_factor=4)
+
+    Estimate the dominant sweep period in samples. Apply a Hann window and
+    zero-pad the centered recording before a real FFT, then interpolate the
+    peak using its two neighbors. For longer recordings also refine the
+    frequency using the residual phase drift of the fundamental.
+
+    If the recording contains fewer than four apparent cycles, use the
+    nearest whole cycle count. When an accurate period is already known for
+    a short record, pass it directly to `initialize_phase`.
+    """
+    function estimate_sweep_period(I::AbstractVector{<:Real}; pad_factor::Integer = 4)
+        n = length(I)
+        n >= 4 && all(isfinite, I) ||
+            throw(ArgumentError("Sweep period estimation needs at least four finite samples"))
+        pad_factor >= 2 || throw(ArgumentError("pad_factor must be at least two"))
+        all(==(first(I)), I) && throw(ArgumentError("Cannot estimate a period from constant current"))
+
+        nfft = Base.checked_mul(n, Int(pad_factor))
+        padded = zeros(Float64, nfft)
+        offset = mean(I)
+        for (j, value) in enumerate(I)
+            padded[j] = (value - offset) * sinpi((j - 1) / (n - 1))^2
+        end
+
+        spectrum = rfft(padded)
+        power, bin = findmax(abs2, @view spectrum[2:end])
+        power > 0 || throw(ArgumentError("No non-DC sweep peak found"))
+        rate = bin / nfft
+        if 1 < bin < length(spectrum) - 1
+            left, center, right = log(abs2(spectrum[bin])), log(power), log(abs2(spectrum[bin+2]))
+            curvature = left - 2center + right
+            if isfinite(curvature) && curvature < 0
+                offset_bins = clamp((left - right) / (2curvature), -0.5, 0.5)
+                rate = (bin + offset_bins) / nfft
+            end
+        end
+
+        n_cycles = round(Int, n * rate)
+        n_cycles < 4 && return n / max(1, n_cycles)
+        return inv(refine_sweep_rate(I, rate))
+    end
+
     function fit_triangle_ramp(t, I, lo, hi)
         keep = lo .<= t .<= hi
         count(keep) >= 2 || throw(ArgumentError("The first sweep has too few samples on a triangle ramp"))
@@ -183,21 +249,17 @@ module IVAnalysisTools
     the record. Estimate the turning point from the intersection of the
     falling and rising ramps in the first period, then apply one circular
     fractional-sample shift to the entire record. Only the ends wrap.
-    By default the strongest non-DC FFT bin determines the period in this
-    mode. Supply `period_samples` when the period is known independently.
+    By default `estimate_sweep_period` estimates the period with a
+    zero-padded FFT. Supply `period_samples` when it is known independently.
     The initial triangle phase in radians is `mod2pi(ϕ * length(I) / period_samples)`
     when using the period in samples employed for alignment.
     """
     function initialize_phase(I; peakfinding = false, waveform = :sine, period_samples = nothing)
         if waveform === :triangle
             length(I) >= 4 || throw(ArgumentError("The recording is too short for triangle alignment"))
+            period = isnothing(period_samples) ? estimate_sweep_period(I) : period_samples
+            ϕ = triangle_phase(I, period)
             I_f = fft(I)
-            if isnothing(period_samples)
-                power, cycles = findmax(abs2, @view I_f[2:(length(I) ÷ 2 + 1)])
-                power > 0 || throw(ArgumentError("No triangle sweep peak found"))
-                period_samples = length(I) / cycles
-            end
-            ϕ = triangle_phase(I, period_samples)
         elseif waveform === :sine
             isnothing(period_samples) || throw(ArgumentError("period_samples requires waveform=:triangle"))
             if !peakfinding
@@ -653,6 +715,6 @@ module IVAnalysisTools
     include("compression.jl")
     using .CompressV2: process_mat_file, process_mat_folder, propose_compression_tolerance
 
-    export blockmean, hann_decimate, initialize_phase, remove_offset!, remove_residual_resistance!, PairedArray, local_line, detect_edges, edge_local_fir
+    export blockmean, hann_decimate, initialize_phase, estimate_sweep_period, remove_offset!, remove_residual_resistance!, PairedArray, local_line, detect_edges, edge_local_fir
     export process_mat_file, process_mat_folder, propose_compression_tolerance
 end
