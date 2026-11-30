@@ -125,29 +125,100 @@ module IVAnalysisTools
 
     fftfreq_index(N) = iseven(N) ? vcat(0:N÷2-1, -N÷2:-1) : vcat(0:(N-1)÷2, -(N-1)÷2:-1)
 
-    function initialize_phase(I; peakfinding = false)
-        if ~peakfinding
+    function fit_triangle_ramp(t, I, lo, hi)
+        keep = lo .<= t .<= hi
+        count(keep) >= 2 || throw(ArgumentError("The first sweep has too few samples on a triangle ramp"))
+        x, y = t[keep], I[keep]
+        x̄, ȳ = mean(x), mean(y)
+        dx = x .- x̄
+        slope = sum(dx .* (y .- ȳ)) / sum(abs2, dx)
+        return slope, ȳ - slope * x̄
+    end
+
+    function triangle_phase(I, period)
+        isfinite(period) && 0 < period <= length(I) ||
+            throw(ArgumentError("period_samples must specify a positive period within the recording"))
+        first_cycle = view(I, 1:ceil(Int, period))
+        length(first_cycle) >= 4 && all(isfinite, first_cycle) ||
+            throw(ArgumentError("The first triangle sweep needs at least four finite samples"))
+
+        # A circular three-point median gives coarse extrema even at the sample boundary.
+        previous, next = circshift(first_cycle, 1), circshift(first_cycle, -1)
+        coarse = clamp.(first_cycle, min.(previous, next), max.(previous, next))
+        lo, hi = argmin(coarse), argmax(coarse)
+        lo != hi || throw(ArgumentError("The first triangle sweep has no distinct extrema"))
+        rise = mod(hi - lo, period)
+        fall = period - rise
+
+        # Express both ramps relative to the coarse lower turn, with the falling
+        # ramp at negative times. Use the middle of each ramp to exclude rounded tips.
+        rising_t = mod.((1:length(first_cycle)) .- lo, period)
+        rising_slope, rising_intercept = fit_triangle_ramp(
+            rising_t, first_cycle, 0.2 * rise, 0.8 * rise)
+        falling_slope, falling_intercept = fit_triangle_ramp(
+            rising_t .- period, first_cycle, -0.8 * fall, -0.2 * fall)
+        falling_slope < 0 < rising_slope ||
+            throw(ArgumentError("The first sweep does not have identifiable rising and falling triangle ramps"))
+        crossing = (falling_intercept - rising_intercept) / (rising_slope - falling_slope)
+        -fall / 2 < crossing < rise / 2 ||
+            throw(ArgumentError("The first triangle sweep has no lower turning point near its minimum"))
+
+        lower_turn = mod(lo - 1 + crossing, period)
+        # The returned phase is per DFT bin, as in initialize_phase(V, ϕ).
+        return -2π * lower_turn / length(I)
+    end
+
+    function apply_fft_phase(spectrum, ϕ)
+        k = fftfreq_index(length(spectrum))
+        return real.(ifft(spectrum .* exp.(-im * ϕ * k)))
+    end
+
+    """
+        initialize_phase(I; peakfinding=false, waveform=:sine, period_samples=nothing)
+
+    Return the phase-aligned current and a correction usable with
+    `initialize_phase(V, ϕ)` on an equally long, synchronized channel.
+
+    With `waveform=:triangle`, align the lower turning point to the start of
+    the record. Estimate the turning point from the intersection of the
+    falling and rising ramps in the first period, then apply one circular
+    fractional-sample shift to the entire record. Only the ends wrap.
+    By default the strongest non-DC FFT bin determines the period in this
+    mode. Supply `period_samples` when the period is known independently.
+    The initial triangle phase in radians is `mod2pi(ϕ * length(I) / period_samples)`
+    when using the period in samples employed for alignment.
+    """
+    function initialize_phase(I; peakfinding = false, waveform = :sine, period_samples = nothing)
+        if waveform === :triangle
+            length(I) >= 4 || throw(ArgumentError("The recording is too short for triangle alignment"))
             I_f = fft(I)
-            ϕ = angle(I_f[2])
-            k = fftfreq_index(length(I))
-            I_r = real.(ifft(I_f .* exp.(-im * ϕ * k)))
+            if isnothing(period_samples)
+                power, cycles = findmax(abs2, @view I_f[2:(length(I) ÷ 2 + 1)])
+                power > 0 || throw(ArgumentError("No triangle sweep peak found"))
+                period_samples = length(I) / cycles
+            end
+            ϕ = triangle_phase(I, period_samples)
+        elseif waveform === :sine
+            isnothing(period_samples) || throw(ArgumentError("period_samples requires waveform=:triangle"))
+            if !peakfinding
+                I_f = fft(I)
+                ϕ = angle(I_f[2])
+            else
+                I_f = fft(I .- mean(I))
+                nfft = length(I)
+                half = 1:(nfft ÷ 2 + 1)
+                ID = argmax(abs2.(I_f[half]))
+                k = fftfreq_index(length(I))
+                ϕ = angle(I_f[ID]) / k[ID]
+            end
         else
-            I_f = fft(I .- mean(I))
-            nfft = length(I)
-            half = 1:(nfft ÷ 2 + 1)
-            ID = argmax(abs2.(I_f[half]))
-            k = fftfreq_index(length(I))
-            ϕ = angle(I_f[ID]) / k[ID]
-            I_r = real.(ifft(I_f .* exp.(-im * ϕ * k)))
+            throw(ArgumentError("waveform must be :sine or :triangle"))
         end
-        return I_r, ϕ
+        return apply_fft_phase(I_f, ϕ), ϕ
     end
 
     function initialize_phase(V, ϕ)
-        V_f = fft(V)
-        k = fftfreq_index(length(V))
-        V_r = real.(ifft(V_f .* exp.(-im * ϕ * k)))
-        return V_r, ϕ
+        return apply_fft_phase(fft(V), ϕ), ϕ
     end
 
     function remove_offset!(V_d)
