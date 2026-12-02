@@ -434,12 +434,15 @@ function rebuild_references!(destination, source, paths)
 end
 
 """
-    process_mat_file(mat_path, output_directory; compression=:blosc,
+    process_mat_file(mat_path[, output_directory]; compression=:blosc,
                      file_as_folder=false, ...)
 
-Write a new .h5 file and return its path. For `measurement.mat`, the default
-destination is `output_directory/measurement.h5`. Set `file_as_folder=true`
-to write `output_directory/measurement/raw.h5`.
+Write a new .h5 file and return its path. For `measurement.mat`, the destination
+is `output_directory/measurement.h5`. Set `file_as_folder=true` to write
+`output_directory/measurement/raw.h5`. In this mode, `output_directory` can be
+omitted to create the folder beside the input file. For example,
+`process_mat_file("data/measurement.mat"; file_as_folder=true)` writes
+`data/measurement/raw.h5`.
 
 Use `compression=:dictionary_delta` for bit-exact waveforms or
 `compression=:quantized_delta` for bounded-error compression. Both preserve
@@ -456,7 +459,7 @@ The legacy `:blosc`, `:deflate`, and `:none` modes default to
 """
 function process_mat_file(
     mat_path::AbstractString,
-    output_directory::AbstractString;
+    output_directory::Union{Nothing,AbstractString} = nothing;
     compression::Symbol = :blosc,
     compression_level::Integer = compression in (:dictionary_delta, :quantized_delta) ? 7 : 5,
     blosc_compressor::AbstractString = "blosclz",
@@ -468,6 +471,10 @@ function process_mat_file(
     file_as_folder::Bool = false,
     overwrite::Bool = false,
 )
+    if isnothing(output_directory)
+        file_as_folder || throw(ArgumentError("output_directory is required unless file_as_folder=true."))
+        output_directory = dirname(mat_path)
+    end
     isfile(mat_path) || throw(ArgumentError("Input file does not exist: $mat_path"))
     HDF5.ishdf5(mat_path) || throw(ArgumentError("Expected a MATLAB v7.3/HDF5 file: $mat_path"))
     target_chunk_bytes >= 1 || throw(ArgumentError("target_chunk_bytes must be positive."))
